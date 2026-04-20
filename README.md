@@ -6,7 +6,7 @@
 
 - **前端**：React + Tailwind CSS + Vite
 - **后端**：Node.js + Express
-- **AI 模型**：GLM API（通过中转平台调用）
+- **AI 模型**：DeepSeek（默认）/ GLM（可切换）
 
 ## 项目结构
 
@@ -53,8 +53,16 @@ cd server && npm install && cd ..
 
 ```env
 PORT=3001
-GLM_BASE_URL=http://45.63.92.15:33015/api
-GLM_AUTH_TOKEN=your_auth_token_here
+LLM_PROVIDER=deepseek
+LLM_BASE_URL=https://api.deepseek.com/v1
+LLM_API_KEY=your_deepseek_api_key_here
+LLM_MODEL=deepseek-chat
+
+# 如需切换到 GLM，可改为：
+# LLM_PROVIDER=glm
+# LLM_BASE_URL=http://45.63.92.15:33015/api
+# LLM_API_KEY=your_glm_token_here
+# LLM_MODEL=glm-4
 ```
 
 ### 4. 启动开发服务器

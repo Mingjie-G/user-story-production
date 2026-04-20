@@ -134,7 +134,7 @@ ${functionList}
 
 【Few-Shot 示例】
 输入：${fewShotExamples[0].input}
-输出：${JSON.stringify(freeExamples[0].output, null, 2)}
+输出：${JSON.stringify(fewShotExamples[0].output, null, 2)}
 
 输入：${fewShotExamples[1].input}
 输出：${JSON.stringify(fewShotExamples[1].output, null, 2)}
@@ -145,25 +145,60 @@ ${functionList}
 - 不要输出 markdown 代码块标记`;
 }
 
-// ============ 调用 GLM API ============
+// ============ 调用大模型 API（DeepSeek / GLM） ============
+function resolveProviderConfig() {
+  const provider = (process.env.LLM_PROVIDER || 'deepseek').toLowerCase();
+
+  if (provider === 'glm') {
+    const baseUrl = process.env.LLM_BASE_URL || process.env.GLM_BASE_URL || 'http://45.63.92.15:33015/api';
+    const apiKey = process.env.LLM_API_KEY || process.env.GLM_AUTH_TOKEN;
+    const model = process.env.LLM_MODEL || 'glm-4';
+    return { provider, baseUrl, apiKey, model };
+  }
+
+  const baseUrl = process.env.LLM_BASE_URL || 'https://api.deepseek.com/v1';
+  const apiKey = process.env.LLM_API_KEY;
+  const model = process.env.LLM_MODEL || 'deepseek-chat';
+  return { provider, baseUrl, apiKey, model };
+}
+
+function resolveChatCompletionsUrl(provider, baseUrl) {
+  const normalizedBaseUrl = baseUrl.replace(/\/+$/, '');
+  if (/\/chat\/completions$/i.test(normalizedBaseUrl)) return normalizedBaseUrl;
+  if (/\/v1$/i.test(normalizedBaseUrl)) return `${normalizedBaseUrl}/chat/completions`;
+  if (provider === 'glm' && /\/api$/i.test(normalizedBaseUrl)) {
+    return `${normalizedBaseUrl}/v1/chat/completions`;
+  }
+  if (provider === 'deepseek') return `${normalizedBaseUrl}/chat/completions`;
+  return `${normalizedBaseUrl}/api/v1/chat/completions`;
+}
+
 async function callGLM(systemPrompt, userInput) {
-  const baseUrl = process.env.GLM_BASE_URL || 'http://45.63.92.15:33015/api';
-  const authToken = process.env.GLM_AUTH_TOKEN;
+  const llmConfig = resolveProviderConfig();
+  const chatCompletionsUrl = resolveChatCompletionsUrl(
+    llmConfig.provider,
+    llmConfig.baseUrl
+  );
+
+  if (!llmConfig.apiKey) {
+    throw new Error('Missing LLM API key: set LLM_API_KEY (or GLM_AUTH_TOKEN for glm)');
+  }
 
   const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
-  const response = await fetch(`${baseUrl}/chat/completions`, {
+  const response = await fetch(chatCompletionsUrl, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${authToken}`,
+      Authorization: `Bearer ${llmConfig.apiKey}`,
     },
     body: JSON.stringify({
-      model: 'glm-4',
+      model: llmConfig.model,
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userInput },
       ],
+      response_format: { type: 'json_object' },
       temperature: 0.3,
       max_tokens: 2048,
     }),
@@ -171,17 +206,35 @@ async function callGLM(systemPrompt, userInput) {
 
   if (!response.ok) {
     const errorText = await response.text();
-    throw new Error(`GLM API error: ${response.status} - ${errorText}`);
+    throw new Error(
+      `${llmConfig.provider.toUpperCase()} API error: ${response.status} - ${errorText}`
+    );
   }
 
   const data = await response.json();
   const content = data.choices?.[0]?.message?.content;
 
   if (!content) {
-    throw new Error('GLM API returned empty content');
+    throw new Error(`${llmConfig.provider.toUpperCase()} API returned empty content`);
   }
 
-  return { content, requestId };
+  return { content, requestId, model: llmConfig.model, provider: llmConfig.provider };
+}
+
+async function repairToTargetJson(rawOutput) {
+  const repairSystemPrompt = `你是 JSON 修复器。你的任务是把输入文本转换成严格合法的 JSON。
+
+【硬性要求】
+1. 只输出 JSON 对象，不要输出 markdown、解释、注释。
+2. JSON 必须能被 JSON.parse 直接解析。
+3. 必须包含字段：userBackground(string), journey(array), valueSummary(string)。
+4. journey 每项必须包含：done(string), story(string), tool(string)。
+5. 若原文缺失字段，请做最小合理补全，且内容使用中文。`;
+
+  return callGLM(
+    repairSystemPrompt,
+    `请将以下内容转换为目标 JSON。只返回 JSON：\n\n${rawOutput}`
+  );
 }
 
 // ============ 响应 Schema 校验 ============
@@ -235,6 +288,34 @@ function checkReadability(result) {
   return issues;
 }
 
+// ============ JSON 清洗与解析 ============
+function normalizeModelOutput(raw) {
+  if (!raw) return '';
+  let text = raw.trim();
+  if (text.startsWith('```json')) text = text.slice(7);
+  if (text.startsWith('```')) text = text.slice(3);
+  if (text.endsWith('```')) text = text.slice(0, -3);
+  return text.trim();
+}
+
+function extractFirstJsonObject(text) {
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start === -1 || end === -1 || end <= start) return text;
+  return text.slice(start, end + 1).trim();
+}
+
+function parseModelJson(rawContent) {
+  const normalized = normalizeModelOutput(rawContent);
+  const candidate = extractFirstJsonObject(normalized);
+  return JSON.parse(candidate);
+}
+
+function previewRawOutput(raw, maxLen = 800) {
+  const text = String(raw ?? '').replace(/\s+/g, ' ').trim();
+  return text.length > maxLen ? `${text.slice(0, maxLen)}...` : text;
+}
+
 // ============ 路由 ============
 app.post('/api/generate', async (req, res) => {
   const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -278,11 +359,15 @@ app.post('/api/generate', async (req, res) => {
 
     // 4. 调用模型
     let content;
+    let usedModel = process.env.LLM_MODEL || 'deepseek-chat';
+    let usedProvider = (process.env.LLM_PROVIDER || 'deepseek').toLowerCase();
     try {
       const result = await callGLM(systemPrompt, userContent);
       content = result.content;
+      usedModel = result.model;
+      usedProvider = result.provider;
     } catch (apiError) {
-      console.error(`[${requestId}] GLM API call failed:`, apiError.message);
+      console.error(`[${requestId}] LLM API call failed:`, apiError.message);
       return res.status(502).json({
         success: false,
         error: {
@@ -294,37 +379,65 @@ app.post('/api/generate', async (req, res) => {
       });
     }
 
-    // 5. 清洗 JSON 输出（去掉可能的 markdown 标记）
-    let cleanContent = content.trim();
-    if (cleanContent.startsWith('```json')) {
-      cleanContent = cleanContent.slice(7);
-    }
-    if (cleanContent.startsWith('```')) {
-      cleanContent = cleanContent.slice(3);
-    }
-    if (cleanContent.endsWith('```')) {
-      cleanContent = cleanContent.slice(0, -3);
-    }
-    cleanContent = cleanContent.trim();
-
-    // 6. JSON Schema 校验
+    // 5. JSON 解析（若失败，重试一次）
     let result;
     try {
-      result = JSON.parse(cleanContent);
+      result = parseModelJson(content);
     } catch (parseError) {
-      console.error(`[${requestId}] JSON parse failed:`, cleanContent);
-      return res.status(500).json({
-        success: false,
-        error: {
-          code: 'INVALID_JSON',
-          message: 'AI 输出格式异常，正在尝试重新生成...',
-          requestId,
-          retryable: true,
-        },
-      });
+      console.error(
+        `[${requestId}] JSON parse failed (first try), raw preview: ${previewRawOutput(content)}`
+      );
+      console.error(`[${requestId}] JSON parse failed, retrying once...`);
+      try {
+        const retryResult = await callGLM(
+          systemPrompt,
+          userContent +
+            '\n\n[注意：你必须返回严格合法的 JSON 对象。禁止 markdown、禁止注释、禁止解释文字、禁止尾逗号，字符串内部双引号必须转义。]'
+        );
+        try {
+          result = parseModelJson(retryResult.content);
+          usedModel = retryResult.model;
+          usedProvider = retryResult.provider;
+        } catch (retrySyntaxError) {
+          console.error(
+            `[${requestId}] JSON parse failed (retry), raw preview: ${previewRawOutput(retryResult.content)}`
+          );
+          throw retrySyntaxError;
+        }
+      } catch (retryParseError) {
+        // 最后兜底：将跑偏文本交给“JSON 修复器”再结构化一次
+        try {
+          const repaired = await repairToTargetJson(content);
+          result = parseModelJson(repaired.content);
+          usedModel = repaired.model;
+          usedProvider = repaired.provider;
+        } catch (repairError) {
+          if (retryParseError instanceof SyntaxError) {
+            console.error(
+              `[${requestId}] JSON parse failed (retry), invalid JSON structure detected`
+            );
+          } else {
+            console.error(
+              `[${requestId}] JSON parse failed (retry), error: ${retryParseError.message}`
+            );
+          }
+          console.error(
+            `[${requestId}] JSON repair failed: ${repairError.message}`
+          );
+          return res.status(500).json({
+            success: false,
+            error: {
+              code: 'INVALID_JSON',
+              message: 'AI 输出格式异常，请重试',
+              requestId,
+              retryable: true,
+            },
+          });
+        }
+      }
     }
 
-    // 7. 业务规则校验（重试一次）
+    // 6. 业务规则校验（重试一次）
     let validated;
     try {
       validated = generateResponseSchema.parse(result);
@@ -339,6 +452,8 @@ app.post('/api/generate', async (req, res) => {
           .replace(/```$/, '')
           .trim();
         validated = generateResponseSchema.parse(JSON.parse(retryContent));
+        usedModel = retryResult.model;
+        usedProvider = retryResult.provider;
       } catch (retryError) {
         return res.status(500).json({
           success: false,
@@ -371,7 +486,8 @@ app.post('/api/generate', async (req, res) => {
       data: {
         ...validated,
         meta: {
-          model: 'glm-4',
+          model: usedModel,
+          provider: usedProvider,
           latencyMs,
           requestId,
         },
